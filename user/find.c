@@ -18,7 +18,6 @@ char *fmtname(char *path) {
   if (strlen(p) >= DIRSIZ) return p;
   memmove(buf, p, strlen(p));
   buf[strlen(p)] = '\0';
-  // memset(buf + strlen(p), ' ', DIRSIZ - strlen(p));
   return buf;
 }
 
