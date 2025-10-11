@@ -338,6 +338,33 @@ void exit(int status) {
 
   acquire(&p->lock);
 
+  // MISSION_1
+  // PRINT PARENT
+  static char *proc_states[] = {
+      [UNUSED] "unused", [SLEEPING] "sleep ", [RUNNABLE] "runble", [RUNNING] "run   ", [ZOMBIE] "zombie"};
+  
+  exit_info("proc %d exit, parent pid %d, name %s, state %s\n",
+            p->pid,
+            original_parent->pid,
+            original_parent->name,
+            proc_states[original_parent->state]);
+  // exit_info("\n");
+  // PRINT CHILD
+  int child_count = 0;
+  struct proc *np;
+  for (np = proc; np < &proc[NPROC]; np++) {
+    if (np->parent == p) {
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n",
+                p->pid,
+                child_count,
+                np->pid,
+                np->name,
+                proc_states[np->state]);
+      // exit_info("\n");
+      child_count++;
+    }
+  }
+
   // Give any children to init.
   reparent(p);
 
@@ -356,7 +383,7 @@ void exit(int status) {
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int flags) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
@@ -396,6 +423,12 @@ int wait(uint64 addr) {
 
     // No point waiting if we don't have any children.
     if (!havekids || p->killed) {
+      release(&p->lock);
+      return -1;
+    }
+
+    // MISSION_2
+    if (flags == 1){
       release(&p->lock);
       return -1;
     }
