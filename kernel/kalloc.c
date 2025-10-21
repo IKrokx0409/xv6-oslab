@@ -18,25 +18,40 @@ struct run {
   struct run *next;
 };
 
-struct {
+struct kmem{
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} ;
+struct kmem kmems[NCPU];
 
-void
-kinit()
-{
-  initlock(&kmem.lock, "kmem");
-  freerange(end, (void*)PHYSTOP);
+void kinit() {
+
+  for (int i = 0; i < NCPU; i++) {
+    initlock(&kmems[i].lock, "kmem");
+    kmems[i].freelist = 0; // 空闲链表
+  }
+  freerange(end, (void *)PHYSTOP);
+
+  // initlock(&kmem.lock, "kmem");
+  // freerange(end, (void *)PHYSTOP);
 }
 
 void
 freerange(void *pa_start, void *pa_end)
 {
   char *p;
-  p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
-    kfree(p);
+  p = (char *)PGROUNDUP((uint64)pa_start);
+  // for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) kfree(p);
+  int i = 0;
+  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) {
+    struct run *r = (struct run *)p;
+    int cpu_id = i % NCPU; 
+    
+    r->next = kmems[cpu_id].freelist;
+    kmems[cpu_id].freelist = r;
+    
+    i++;
+  }
 }
 
 // Free the page of physical memory pointed at by v,
@@ -56,10 +71,19 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  // acquire(&kmem.lock);
+  // r->next = kmem.freelist;
+  // kmem.freelist = r;
+  // release(&kmem.lock);
+  push_off(); 
+  int cpu_id = cpuid(); 
+
+  acquire(&kmems[cpu_id].lock);
+  r->next = kmems[cpu_id].freelist;
+  kmems[cpu_id].freelist = r;
+  release(&kmems[cpu_id].lock);
+  
+  pop_off();
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -69,14 +93,38 @@ void *
 kalloc(void)
 {
   struct run *r;
+  push_off(); 
+  int cpu_id = cpuid();
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  acquire(&kmems[cpu_id].lock);
+  r = kmems[cpu_id].freelist;
+  if (r) kmems[cpu_id].freelist = r->next;
+  release(&kmems[cpu_id].lock);
 
-  if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
-  return (void*)r;
+  // if (r) memset((char *)r, 5, PGSIZE);  // fill with junk
+  // return (void *)r;
+  if (r) {
+    pop_off();
+    memset((char *)r, 5, PGSIZE); 
+    return (void *)r;
+  }
+
+  // 从其他CPU窃取
+  for (int i = 1; i < NCPU; i++) {
+    int steal_cpu = (cpu_id + i) % NCPU; 
+
+    acquire(&kmems[steal_cpu].lock);
+    r = kmems[steal_cpu].freelist;
+    if (r) kmems[steal_cpu].freelist = r->next;
+    release(&kmems[steal_cpu].lock);
+
+    if (r) {
+      pop_off();
+      memset((char *)r, 5, PGSIZE); 
+      return (void *)r;
+    }
+  }
+
+  pop_off(); 
+  return 0; 
 }
