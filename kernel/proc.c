@@ -28,15 +28,17 @@ void procinit(void) {
   initlock(&pid_lock, "nextpid");
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
-
+    p->kstack = KSTACK((int)(p - proc));
     // Allocate a page for the process's kernel stack.
     // Map it high in memory, followed by an invalid
     // guard page.
     char *pa = kalloc();
     if (pa == 0) panic("kalloc");
-    uint64 va = KSTACK((int)(p - proc));
-    kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
-    p->kstack = va;
+    // uint64 va = KSTACK((int)(p - proc));
+
+    p->kstack_pa = (uint64)pa;
+    kvmmap(p->kstack, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+    // p->kstack = va;
   }
   kvminithart();
 }
@@ -99,6 +101,7 @@ found:
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+    freeproc(p);
     release(&p->lock);
     return 0;
   }
@@ -107,6 +110,20 @@ found:
   p->pagetable = proc_pagetable(p);
   if (p->pagetable == 0) {
     freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  p->k_pagetable = proc_kpagetable();
+  if(p->k_pagetable == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // 将该进程的内核栈映射到其独立的内核页表中
+  if(mappages(p->k_pagetable, p->kstack, PGSIZE, p->kstack_pa, PTE_R | PTE_W) < 0){
+    freeproc(p); 
     release(&p->lock);
     return 0;
   }
@@ -128,6 +145,11 @@ static void freeproc(struct proc *p) {
   p->trapframe = 0;
   if (p->pagetable) proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
+
+  if(p->k_pagetable)
+    proc_kpagetable_free(p->k_pagetable, p->kstack);
+  p->k_pagetable = 0;
+
   p->sz = 0;
   p->pid = 0;
   p->parent = 0;
@@ -193,6 +215,8 @@ void userinit(void) {
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
 
+  sync_pagetable(p);
+
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
   p->trapframe->sp = PGSIZE;  // user stack pointer
@@ -220,6 +244,9 @@ int growproc(int n) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
+
+  sync_pagetable(p);
+  
   return 0;
 }
 
@@ -242,6 +269,8 @@ int fork(void) {
     return -1;
   }
   np->sz = p->sz;
+
+  sync_pagetable(np);
 
   np->parent = p;
 
@@ -421,6 +450,9 @@ void scheduler(void) {
     // Avoid deadlock by ensuring that devices can interrupt.
     intr_on();
 
+    w_satp(MAKE_SATP(kernel_pagetable));
+    sfence_vma();
+
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -430,6 +462,10 @@ void scheduler(void) {
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+
+        w_satp(MAKE_SATP(p->k_pagetable));
+        sfence_vma();
+
         swtch(&c->context, &p->context);
 
         // Process is done running for now.

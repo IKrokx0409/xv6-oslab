@@ -29,8 +29,13 @@ int copyin_new(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
   struct proc *p = myproc();
 
   if (srcva >= p->sz || srcva + len >= p->sz || srcva + len < srcva) return -1;
-  memmove((void *)dst, (void *)srcva, len);
-  stats.ncopyin++;  // XXX lock
+  uint64 s = r_sstatus();      // 保存 sstatus
+  w_sstatus(s | SSTATUS_SUM);
+  
+  memmove((void *)dst, (void *)srcva, len); 
+  
+  w_sstatus(s); // 恢复 sstatus
+  stats.ncopyin++; 
   return 0;
 }
 
@@ -40,12 +45,35 @@ int copyin_new(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // Return 0 on success, -1 on error.
 int copyinstr_new(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
   struct proc *p = myproc();
-  char *s = (char *)srcva;
+  char *s_user = (char *)srcva;
 
-  stats.ncopyinstr++;  // XXX lock
-  for (int i = 0; i < max && srcva + i < p->sz; i++) {
-    dst[i] = s[i];
-    if (s[i] == '\0') return 0;
+  stats.ncopyinstr++;
+  uint64 s = r_sstatus();      
+  w_sstatus(s | SSTATUS_SUM); 
+  
+  // char *s_user = (char *)srcva; 
+  int got_null = 0;
+
+  // 检查 p->sz）
+  for (int i = 0; i < max; i++) {
+    if(srcva + i >= p->sz) { // 检查是否越界
+      break; // 到达用户内存末尾 不ok
+    }
+    
+    dst[i] = s_user[i];
+    
+    if (s_user[i] == '\0') {
+      got_null = 1;
+      break;
+    }
   }
-  return -1;
+  
+  w_sstatus(s);
+  // for (int i = 0; i < max && srcva + i < p->sz; i++) {
+  //   dst[i] = s_user[i];
+  //   if (s_user[i] == '\0') return 0;
+  // }
+  // return -1;
+
+  return got_null ? 0 : -1;
 }

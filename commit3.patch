@@ -1,0 +1,361 @@
+diff --git a/.gitignore b/.gitignore
+index 29b599f..bfc6894 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -25,3 +25,4 @@ barrier
+ compile_commands.json
+ .gdb_history
+ .cache/
++commit.patch
+\ No newline at end of file
+diff --git a/Makefile b/Makefile
+index 6d33c99..d9a1c31 100644
+--- a/Makefile
++++ b/Makefile
+@@ -327,15 +327,8 @@ ping:
+ 	python3 ping.py $(FWDPORT)
+ endif
+ 
+-GDBARGS = 
+-GDBARGS += -ex 'set architecture riscv:rv64'
+-GDBARGS += -ex 'target remote 127.0.0.1:$(GDBPORT)'
+-GDBARGS += -ex 'symbol-file kernel/kernel'
+-GDBARGS += -ex 'set riscv use-compressed-breakpoints yes'
+-
+-
+ gdb: 
+-	$(GDB) $(GDBARGS)
++	$(GDB)
+ 
+ ##
+ ##  FOR testing lab grading script
+diff --git a/kernel/bio.c b/kernel/bio.c
+index 60d91a6..5ea585d 100644
+--- a/kernel/bio.c
++++ b/kernel/bio.c
+@@ -23,14 +23,22 @@
+ #include "fs.h"
+ #include "buf.h"
+ 
++#define BUCKET 13
++
++static uint
++hash(uint blockno)
++{
++  return blockno % BUCKET;
++}
++
+ struct {
+-  struct spinlock lock;
++  struct spinlock lock[BUCKET];
+   struct buf buf[NBUF];
+ 
+   // Linked list of all buffers, through prev/next.
+   // Sorted by how recently the buffer was used.
+   // head.next is most recent, head.prev is least.
+-  struct buf head;
++  struct buf head[BUCKET];
+ } bcache;
+ 
+ void
+@@ -38,17 +46,25 @@ binit(void)
+ {
+   struct buf *b;
+ 
+-  initlock(&bcache.lock, "bcache");
++  for (int i = 0; i < BUCKET; i++) {
++    initlock(&bcache.lock[i], "bcache");
++    // LRU 
++    bcache.head[i].prev = &bcache.head[i];
++    bcache.head[i].next = &bcache.head[i];
++  }
++
++  // initlock(&bcache.lock, "bcache");
+ 
+   // Create linked list of buffers
+-  bcache.head.prev = &bcache.head;
+-  bcache.head.next = &bcache.head;
+-  for(b = bcache.buf; b < bcache.buf+NBUF; b++){
+-    b->next = bcache.head.next;
+-    b->prev = &bcache.head;
++  // bcache.head.prev = &bcache.head;
++  // bcache.head.next = &bcache.head;
++  for(b = bcache.buf; b < bcache.buf+NBUF; b++){ 
++    b->next = bcache.head[hash(b - bcache.buf)].next;
++    b->prev = &bcache.head[hash(b - bcache.buf)];
+     initsleeplock(&b->lock, "buffer");
+-    bcache.head.next->prev = b;
+-    bcache.head.next = b;
++    bcache.head[hash(b - bcache.buf)].next->prev = b;
++    bcache.head[hash(b - bcache.buf)].next = b;
++
+   }
+ }
+ 
+@@ -60,13 +76,13 @@ bget(uint dev, uint blockno)
+ {
+   struct buf *b;
+ 
+-  acquire(&bcache.lock);
++  acquire(&bcache.lock[hash(blockno)]);
+ 
+   // Is the block already cached?
+-  for(b = bcache.head.next; b != &bcache.head; b = b->next){
++  for(b = bcache.head[hash(blockno)].next; b != &bcache.head[hash(blockno)]; b = b->next){
+     if(b->dev == dev && b->blockno == blockno){
+       b->refcnt++;
+-      release(&bcache.lock);
++      release(&bcache.lock[hash(blockno)]);
+       acquiresleep(&b->lock);
+       return b;
+     }
+@@ -74,17 +90,69 @@ bget(uint dev, uint blockno)
+ 
+   // Not cached.
+   // Recycle the least recently used (LRU) unused buffer.
+-  for(b = bcache.head.prev; b != &bcache.head; b = b->prev){
++  for(b = bcache.head[hash(blockno)].prev; b != &bcache.head[hash(blockno)]; b = b->prev){
+     if(b->refcnt == 0) {
+       b->dev = dev;
+       b->blockno = blockno;
+       b->valid = 0;
+       b->refcnt = 1;
+-      release(&bcache.lock);
++
++      b->next->prev = b->prev;
++      b->prev->next = b->next;
++      b->next = bcache.head[hash(blockno)].next;
++      b->prev = &bcache.head[hash(blockno)];
++      bcache.head[hash(blockno)].next->prev = b;
++      bcache.head[hash(blockno)].next = b;
++
++      release(&bcache.lock[hash(blockno)]);
+       acquiresleep(&b->lock);
+       return b;
+     }
+   }
++
++  release(&bcache.lock[hash(blockno)]); 
++
++  // 需要偷桶
++  struct buf *stolen_buf = 0;
++  for (int i = 0; i < BUCKET; i++) {
++    uint steal_h = (hash(blockno) + i + 1) % BUCKET; 
++    if (steal_h == hash(blockno)) continue; 
++
++    acquire(&bcache.lock[steal_h]);
++
++    for (b = bcache.head[steal_h].prev; b != &bcache.head[steal_h]; b = b->prev) {
++      if (b->refcnt == 0) {
++        stolen_buf = b;
++        stolen_buf->refcnt = 1;
++        
++        stolen_buf->next->prev = stolen_buf->prev;
++        stolen_buf->prev->next = stolen_buf->next;
++
++        stolen_buf->dev = dev;
++        stolen_buf->blockno = blockno; 
++        stolen_buf->valid = 0;
++        
++        break; // 找到一个就停止
++      }
++    }
++    
++    release(&bcache.lock[steal_h]);
++
++    if (stolen_buf) {
++      // 成功窃取
++      acquire(&bcache.lock[hash(blockno)]); // 重新获取目标桶的锁
++
++      stolen_buf->next = bcache.head[hash(blockno)].next;
++      stolen_buf->prev = &bcache.head[hash(blockno)];
++      bcache.head[hash(blockno)].next->prev = stolen_buf;
++      bcache.head[hash(blockno)].next = stolen_buf;
++      release(&bcache.lock[hash(blockno)]);
++      
++      acquiresleep(&stolen_buf->lock);
++      return stolen_buf;
++    }
++  }
++  // 偷也没偷到
+   panic("bget: no buffers");
+ }
+ 
+@@ -121,33 +189,32 @@ brelse(struct buf *b)
+ 
+   releasesleep(&b->lock);
+ 
+-  acquire(&bcache.lock);
++  acquire(&bcache.lock[hash(b -> blockno)]);
+   b->refcnt--;
+   if (b->refcnt == 0) {
+     // no one is waiting for it.
+     b->next->prev = b->prev;
+     b->prev->next = b->next;
+-    b->next = bcache.head.next;
+-    b->prev = &bcache.head;
+-    bcache.head.next->prev = b;
+-    bcache.head.next = b;
++    b->next = bcache.head[hash(b -> blockno)].next;
++    b->prev = &bcache.head[hash(b -> blockno)];
++    bcache.head[hash(b -> blockno)].next->prev = b;
++    bcache.head[hash(b -> blockno)].next = b;
+   }
+-  
+-  release(&bcache.lock);
++  release(&bcache.lock[hash(b -> blockno)]);
+ }
+ 
+ void
+ bpin(struct buf *b) {
+-  acquire(&bcache.lock);
++  acquire(&bcache.lock[hash(b -> blockno)]);
+   b->refcnt++;
+-  release(&bcache.lock);
++  release(&bcache.lock[hash(b -> blockno)]);
+ }
+ 
+ void
+ bunpin(struct buf *b) {
+-  acquire(&bcache.lock);
++  acquire(&bcache.lock[hash(b -> blockno)]);
+   b->refcnt--;
+-  release(&bcache.lock);
++  release(&bcache.lock[hash(b -> blockno)]);
+ }
+ 
+ 
+diff --git a/kernel/kalloc.c b/kernel/kalloc.c
+index fa6a0ac..4039276 100644
+--- a/kernel/kalloc.c
++++ b/kernel/kalloc.c
+@@ -18,25 +18,40 @@ struct run {
+   struct run *next;
+ };
+ 
+-struct {
++struct kmem{
+   struct spinlock lock;
+   struct run *freelist;
+-} kmem;
++} ;
++struct kmem kmems[NCPU];
+ 
+-void
+-kinit()
+-{
+-  initlock(&kmem.lock, "kmem");
+-  freerange(end, (void*)PHYSTOP);
++void kinit() {
++
++  for (int i = 0; i < NCPU; i++) {
++    initlock(&kmems[i].lock, "kmem");
++    kmems[i].freelist = 0; // 空闲链表
++  }
++  freerange(end, (void *)PHYSTOP);
++
++  // initlock(&kmem.lock, "kmem");
++  // freerange(end, (void *)PHYSTOP);
+ }
+ 
+ void
+ freerange(void *pa_start, void *pa_end)
+ {
+   char *p;
+-  p = (char*)PGROUNDUP((uint64)pa_start);
+-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
+-    kfree(p);
++  p = (char *)PGROUNDUP((uint64)pa_start);
++  // for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) kfree(p);
++  int i = 0;
++  for (; p + PGSIZE <= (char *)pa_end; p += PGSIZE) {
++    struct run *r = (struct run *)p;
++    int cpu_id = i % NCPU; 
++    
++    r->next = kmems[cpu_id].freelist;
++    kmems[cpu_id].freelist = r;
++    
++    i++;
++  }
+ }
+ 
+ // Free the page of physical memory pointed at by v,
+@@ -56,10 +71,19 @@ kfree(void *pa)
+ 
+   r = (struct run*)pa;
+ 
+-  acquire(&kmem.lock);
+-  r->next = kmem.freelist;
+-  kmem.freelist = r;
+-  release(&kmem.lock);
++  // acquire(&kmem.lock);
++  // r->next = kmem.freelist;
++  // kmem.freelist = r;
++  // release(&kmem.lock);
++  push_off(); 
++  int cpu_id = cpuid(); 
++
++  acquire(&kmems[cpu_id].lock);
++  r->next = kmems[cpu_id].freelist;
++  kmems[cpu_id].freelist = r;
++  release(&kmems[cpu_id].lock);
++  
++  pop_off();
+ }
+ 
+ // Allocate one 4096-byte page of physical memory.
+@@ -69,14 +93,38 @@ void *
+ kalloc(void)
+ {
+   struct run *r;
++  push_off(); 
++  int cpu_id = cpuid();
++
++  acquire(&kmems[cpu_id].lock);
++  r = kmems[cpu_id].freelist;
++  if (r) kmems[cpu_id].freelist = r->next;
++  release(&kmems[cpu_id].lock);
++
++  // if (r) memset((char *)r, 5, PGSIZE);  // fill with junk
++  // return (void *)r;
++  if (r) {
++    pop_off();
++    memset((char *)r, 5, PGSIZE); 
++    return (void *)r;
++  }
++
++  // 从其他CPU窃取
++  for (int i = 1; i < NCPU; i++) {
++    int steal_cpu = (cpu_id + i) % NCPU; 
++
++    acquire(&kmems[steal_cpu].lock);
++    r = kmems[steal_cpu].freelist;
++    if (r) kmems[steal_cpu].freelist = r->next;
++    release(&kmems[steal_cpu].lock);
+ 
+-  acquire(&kmem.lock);
+-  r = kmem.freelist;
+-  if(r)
+-    kmem.freelist = r->next;
+-  release(&kmem.lock);
++    if (r) {
++      pop_off();
++      memset((char *)r, 5, PGSIZE); 
++      return (void *)r;
++    }
++  }
+ 
+-  if(r)
+-    memset((char*)r, 5, PGSIZE); // fill with junk
+-  return (void*)r;
++  pop_off(); 
++  return 0; 
+ }
+diff --git a/time.txt b/time.txt
+new file mode 100644
+index 0000000..62f9457
+--- /dev/null
++++ b/time.txt
+@@ -0,0 +1 @@
++6
+\ No newline at end of file

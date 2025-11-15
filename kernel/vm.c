@@ -5,6 +5,8 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
+#include "spinlock.h"
+#include "proc.h"
 
 /*
  * the kernel's page table.
@@ -185,6 +187,27 @@ void uvminit(pagetable_t pagetable, uchar *src, uint sz) {
   memmove(mem, src, sz);
 }
 
+pagetable_t proc_kpagetable(void)
+{
+  pagetable_t kpgtbl;
+
+  kpgtbl = (pagetable_t) kalloc();
+  if(kpgtbl == 0)
+    return 0;
+  memset(kpgtbl, 0, PGSIZE);
+
+  // (kpgtbl, va, size, pa, perm)
+  mappages(kpgtbl, UART0, PGSIZE, UART0, PTE_R | PTE_W);
+  mappages(kpgtbl, VIRTIO0, PGSIZE, VIRTIO0, PTE_R | PTE_W);
+  mappages(kpgtbl, PLIC, 0x400000, PLIC, PTE_R | PTE_W);
+  mappages(kpgtbl, KERNBASE, (uint64)etext-KERNBASE, KERNBASE, PTE_R | PTE_X);
+  mappages(kpgtbl, (uint64)etext, PHYSTOP-(uint64)etext, (uint64)etext, PTE_R | PTE_W);
+  mappages(kpgtbl, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X);
+
+  return kpgtbl;
+}
+
+
 // Allocate PTEs and physical memory to grow process from oldsz to
 // newsz, which need not be page aligned.  Returns new size or 0 on error.
 uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz) {
@@ -316,21 +339,28 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Copy len bytes to dst from virtual address srcva in a given page table.
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
-  uint64 n, va0, pa0;
+  // uint64 n, va0, pa0;
 
-  while (len > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > len) n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
+  // while (len > 0) {
+  //   va0 = PGROUNDDOWN(srcva);
+  //   pa0 = walkaddr(pagetable, va0);
+  //   if (pa0 == 0) return -1;
+  //   n = PGSIZE - (srcva - va0);
+  //   if (n > len) n = len;
+  //   memmove(dst, (void *)(pa0 + (srcva - va0)), n);
 
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
+  //   len -= n;
+  //   dst += n;
+  //   srcva = va0 + PGSIZE;
+  // }
+  // return 0;
+
+  struct proc *p = myproc();
+  if(srcva + len < srcva || srcva + len > p->sz) { 
+    return -1;
   }
-  return 0;
+  return copyin_new(pagetable, dst, srcva, len);
+
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -338,38 +368,41 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 // until a '\0', or max.
 // Return 0 on success, -1 on error.
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
-  uint64 n, va0, pa0;
-  int got_null = 0;
 
-  while (got_null == 0 && max > 0) {
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if (pa0 == 0) return -1;
-    n = PGSIZE - (srcva - va0);
-    if (n > max) n = max;
+  return copyinstr_new(pagetable, dst, srcva, max);
 
-    char *p = (char *)(pa0 + (srcva - va0));
-    while (n > 0) {
-      if (*p == '\0') {
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
-    }
+  // uint64 n, va0, pa0;
+  // int got_null = 0;
 
-    srcva = va0 + PGSIZE;
-  }
-  if (got_null) {
-    return 0;
-  } else {
-    return -1;
-  }
+  // while (got_null == 0 && max > 0) {
+  //   va0 = PGROUNDDOWN(srcva);
+  //   pa0 = walkaddr(pagetable, va0);
+  //   if (pa0 == 0) return -1;
+  //   n = PGSIZE - (srcva - va0);
+  //   if (n > max) n = max;
+
+  //   char *p = (char *)(pa0 + (srcva - va0));
+  //   while (n > 0) {
+  //     if (*p == '\0') {
+  //       *dst = '\0';
+  //       got_null = 1;
+  //       break;
+  //     } else {
+  //       *dst = *p;
+  //     }
+  //     --n;
+  //     --max;
+  //     p++;
+  //     dst++;
+  //   }
+
+  //   srcva = va0 + PGSIZE;
+  // }
+  // if (got_null) {
+  //   return 0;
+  // } else {
+  //   return -1;
+  // }
 }
 
 // check if use global kpgtbl or not
@@ -378,4 +411,99 @@ int test_pagetable() {
   uint64 gsatp = MAKE_SATP(kernel_pagetable);
   printf("test_pagetable: %d\n", satp != gsatp);
   return satp != gsatp;
+}
+
+// MISSION 1
+void vmprint_recursive(pagetable_t pgtbl, int level, uint64 va_prefix)
+{
+  // 遍历当前页表的512个PTE
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pgtbl[i];
+
+    // 只打印有效的PTE
+    if (pte & PTE_V) {
+      for (int l = 0; l < level; l++) {
+        printf("||   ");
+      }
+
+      // 提取物理地址
+      uint64 pa = PTE2PA(pte);
+
+      // 全为0说明是中间节点
+      if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+        printf("||idx: %d: pa: %p, flags: ----\n", i, pa);
+        uint64 next_va_prefix = va_prefix | ((uint64)i << (12 + 9 * (2 - level)));
+        // 递归
+        vmprint_recursive((pagetable_t)pa, level + 1, next_va_prefix);
+        
+      } else {
+        // 叶子节点
+        uint64 va = va_prefix | ((uint64)i << 12);
+        printf("||idx: %d: va: %p -> pa: %p, flags: ", i, va, pa);
+        printf("%s", (pte & PTE_R) ? "r" : "-");
+        printf("%s", (pte & PTE_W) ? "w" : "-");
+        printf("%s", (pte & PTE_X) ? "x" : "-");
+        printf("%s", (pte & PTE_U) ? "u" : "-");
+        printf("\n");
+      }
+    }
+  }
+}
+
+// vmprint 入口函数
+void vmprint(pagetable_t pgtbl)
+{
+  printf("page table %p\n", pgtbl);
+  // 递归
+  vmprint_recursive(pgtbl, 0, 0);
+}
+
+// mission 2
+void
+proc_kpagetable_free(pagetable_t kpgtbl, uint64 kstack)
+{
+  // 解除内核栈映射
+  uvmunmap(kpgtbl, kstack, 1, 0);
+  // TRAMPOLINE
+  uvmunmap(kpgtbl, TRAMPOLINE, 1, 0);
+  // text
+  uint64 ktext_pages = PGROUNDUP((uint64)etext - KERNBASE) / PGSIZE;
+  uvmunmap(kpgtbl, KERNBASE, ktext_pages, 0);
+  // data 和 RAM
+  uint64 kdata_pages = (PHYSTOP - (uint64)etext) / PGSIZE;
+  uvmunmap(kpgtbl, (uint64)etext, kdata_pages, 0);
+  uvmunmap(kpgtbl, PLIC, 0x400000 / PGSIZE, 0);
+  // VIRTIO
+  uvmunmap(kpgtbl, VIRTIO0, 1, 0);
+  // UART
+  uvmunmap(kpgtbl, UART0, 1, 0);
+  pte_t *l2_pte = &kpgtbl[0];
+  if(*l2_pte & PTE_V) {
+      pagetable_t l1_table = (pagetable_t)PTE2PA(*l2_pte);
+      for(int i = 0; i < 24; i++) {
+          l1_table[i] = 0;
+      }
+  }
+  freewalk(kpgtbl);
+}
+
+void
+sync_pagetable(struct proc *p)
+{
+  pte_t *user_l2_pte = &p->pagetable[0];
+  pte_t *kern_l2_pte = &p->k_pagetable[0];
+
+  pagetable_t kern_l1_table = (pagetable_t)PTE2PA(*kern_l2_pte);
+
+  if(!(*user_l2_pte & PTE_V)) {
+    for(int i = 0; i < 24; i++) {
+        kern_l1_table[i] = 0;
+    }
+    return;
+  }
+
+  pagetable_t user_l1_table = (pagetable_t)PTE2PA(*user_l2_pte);
+  for(int i = 0; i < 24; i++) {
+      kern_l1_table[i] = user_l1_table[i];
+  }
 }
